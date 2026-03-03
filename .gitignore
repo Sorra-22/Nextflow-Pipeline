@@ -1,0 +1,16 @@
+# results and work
+results/
+work/
+.nextflow*
+*.log
+
+# OS/IDE
+.DS_Store
+.vscode/
+.idea/
+
+# data (keep structure, not large files)
+data/fastq/*
+data/ref/*
+!data/fastq/.keep
+!data/ref/.keep
