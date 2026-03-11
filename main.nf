@@ -4,310 +4,303 @@ nextflow.enable.dsl=2
 
 /*
  * rnaseq-nextflow-docker
- * Steps: FastQC -> MultiQC -> Salmon quant -> DESeq2 (tximport)
+ * End-to-end bulk RNA-seq: FastQC → MultiQC → Salmon quant → DESeq2 (tximport)
  */
 
-include { sanity_check_samplesheet } from './scripts/helpers.sh'
+// ─── Parameters ──────────────────────────────────────────────────────────────
+params.samples           = params.samples           ?: 'assets/samplesheet_example.csv'
+params.outdir            = params.outdir            ?: 'results'
+params.threads           = params.threads           ?: 4
+params.memory_fastqc     = params.memory_fastqc     ?: '2 GB'
+params.memory_salmon     = params.memory_salmon     ?: '8 GB'
+params.memory_deseq2     = params.memory_deseq2     ?: '4 GB'
 
-params.samples         = params.samples ?: 'assets/samplesheet_example.csv'
-params.outdir          = params.outdir ?: 'results'
-params.threads         = params.threads ?: 4
-params.memory_fastqc   = params.memory_fastqc ?: '1 GB'
-params.memory_salmon   = params.memory_salmon ?: '4 GB'
-params.memory_deseq2   = params.memory_deseq2 ?: '4 GB'
+// Reference inputs (one of the three is required for quantification)
+params.transcript_fasta  = params.transcript_fasta  ?: null
+params.transcript_url    = params.transcript_url    ?: null
+params.salmon_index      = params.salmon_index      ?: null
 
-params.transcript_fasta = params.transcript_fasta ?: null
-params.transcript_url   = params.transcript_url ?: null
-
-// If provided, pipeline will skip reference download/index build
-params.salmon_index     = params.salmon_index ?: null
+// Optional gene-level annotation for DESeq2 (enables gene-level DE; omit for transcript-level)
+params.gtf               = params.gtf               ?: null
 
 // Optional toggles
-params.skip_qc          = params.skip_qc ?: false
-params.skip_deseq2      = params.skip_deseq2 ?: false
+params.skip_qc           = params.skip_qc           ?: false
+params.skip_deseq2       = params.skip_deseq2       ?: false
 
+// ─── Banner ──────────────────────────────────────────────────────────────────
 log.info """
 ========================================
-RNA-seq Nextflow + Docker Pipeline
-- samples:        ${params.samples}
-- outdir:         ${params.outdir}
-- threads:        ${params.threads}
-- salmon_index:   ${params.salmon_index ?: 'NOT PROVIDED (will build if transcript provided)'}
-- transcript_fasta:${params.transcript_fasta ?: 'NOT PROVIDED'}
-- transcript_url: ${params.transcript_url ?: 'NOT PROVIDED'}
-- skip_qc:        ${params.skip_qc}
-- skip_deseq2:    ${params.skip_deseq2}
+  RNA-seq Nextflow + Docker Pipeline
+========================================
+  samples         : ${params.samples}
+  outdir          : ${params.outdir}
+  threads         : ${params.threads}
+  salmon_index    : ${params.salmon_index    ?: '(will build from transcript)'}
+  transcript_fasta: ${params.transcript_fasta ?: 'NOT PROVIDED'}
+  transcript_url  : ${params.transcript_url   ?: 'NOT PROVIDED'}
+  gtf             : ${params.gtf             ?: 'NOT PROVIDED (transcript-level DE)'}
+  skip_qc         : ${params.skip_qc}
+  skip_deseq2     : ${params.skip_deseq2}
 ========================================
 """
 
-/*
- * Channels
- */
-Channel
-  .fromPath(params.samples)
-  .ifEmpty { error "Samplesheet not found: ${params.samples}" }
-  .set { ch_samplesheet }
-
+// ─── Workflow ────────────────────────────────────────────────────────────────
 workflow {
 
-  /*
-   * Parse samplesheet CSV
-   * Required columns: sample, condition, fastq_1, fastq_2 (fastq_2 may be empty for single-end)
-   */
-  ch_samples =
-    ch_samplesheet
-      .splitCsv(header: true)
-      .map { row ->
-        def sample = (row.sample ?: '').toString().trim()
-        def condition = (row.condition ?: '').toString().trim()
-        def f1 = (row.fastq_1 ?: '').toString().trim()
-        def f2 = (row.fastq_2 ?: '').toString().trim()
+    /*
+     * Parse samplesheet CSV
+     * Required columns: sample, condition, fastq_1
+     * Optional column : fastq_2 (empty string → single-end mode)
+     */
+    ch_samples = Channel
+        .fromPath(params.samples, checkIfExists: true)
+        .splitCsv(header: true, strip: true)
+        .map { row ->
+            def sample    = row.sample?.trim()
+            def condition = row.condition?.trim()
+            def f1        = row.fastq_1?.trim()
+            def f2        = row.fastq_2?.trim() ?: ''
 
-        if (!sample || !condition || !f1) {
-          error "Invalid row in samplesheet. Must include sample, condition, fastq_1. Row: ${row}"
+            if (!sample || !condition || !f1) {
+                error "Invalid samplesheet row (needs: sample, condition, fastq_1). Row: ${row}"
+            }
+
+            def fq1 = file(f1, checkIfExists: true)
+            def fq2 = f2 ? file(f2, checkIfExists: true) : []
+
+            tuple(sample, condition, fq1, fq2)
         }
 
-        // Nextflow path resolution
-        def fq1 = file(f1)
-        def fq2 = f2 ? file(f2) : null
+    // ── QC: FastQC per sample, MultiQC aggregate ──────────────────────────
+    if (!params.skip_qc) {
+        QC_FASTQC(ch_samples)
+        QC_MULTIQC(QC_FASTQC.out.zips.collect())
+    } else {
+        log.info "Skipping QC steps (--skip_qc true)"
+    }
 
-        tuple(sample, condition, fq1, fq2)
-      }
-      .tap { tuples ->
-        // Minimal sanity: ensure FASTQs exist (Nextflow will also error if missing)
-        // Keep this lightweight and deterministic
-      }
+    // ── Reference / Salmon index ──────────────────────────────────────────
+    //  Priority: (1) existing index → (2) local FASTA → (3) remote URL
+    if (params.salmon_index) {
+        ch_index = Channel.value(file(params.salmon_index, checkIfExists: true))
+    } else if (params.transcript_fasta || params.transcript_url) {
+        REF_GET()
+        INDEX_SALMON(REF_GET.out.transcripts)
+        ch_index = INDEX_SALMON.out.index_dir.first()
+    } else {
+        error "Provide one of: --salmon_index, --transcript_fasta, or --transcript_url"
+    }
 
-  /*
-   * QC: FastQC per FASTQ, then MultiQC
-   */
-  if (!params.skip_qc) {
-    fastqc_out = QC_FASTQC(ch_samples)
-    QC_MULTIQC(fastqc_out.collect())
-  } else {
-    log.info "Skipping QC steps (--skip_qc true)"
-  }
+    // ── Quantification: Salmon quasi-mapping ──────────────────────────────
+    QUANT_SALMON(ch_samples, ch_index)
 
-  /*
-   * Reference / index
-   * Priority:
-   * 1) params.salmon_index if provided
-   * 2) build index from transcript_fasta or transcript_url
-   */
-  ch_index = Channel.empty()
+    // ── Differential expression: DESeq2 via tximport ─────────────────────
+    if (!params.skip_deseq2) {
 
-  if (params.salmon_index) {
-    ch_index = Channel.value(file(params.salmon_index))
-  } else {
-    ref_fa = REF_GET()
-    ch_index = INDEX_SALMON(ref_fa)
-  }
+        // Collect quantification output directories
+        ch_quant_dirs = QUANT_SALMON.out.quants
+            .map { sample, condition, dir -> dir }
+            .collect()
 
-  /*
-   * Quantification
-   */
-  quant_out = QUANT_SALMON(ch_samples, ch_index)
+        // Stage GTF only if provided; otherwise use sentinel NO_FILE
+        ch_gtf = params.gtf
+            ? Channel.value(file(params.gtf, checkIfExists: true))
+            : Channel.value(file("${projectDir}/assets/NO_FILE"))
 
-  /*
-   * DESeq2
-   */
-  if (!params.skip_deseq2) {
-    DE_DESEQ2(ch_samplesheet, quant_out.collect())
-  } else {
-    log.info "Skipping DESeq2 (--skip_deseq2 true)"
-  }
+        DE_DESEQ2(
+            Channel.fromPath(params.samples, checkIfExists: true),
+            ch_quant_dirs,
+            ch_gtf,
+            Channel.value(file("${projectDir}/scripts/run_deseq2.R", checkIfExists: true))
+        )
 
-  /*
-   * Versions capture
-   */
-  VERSIONS_CAPTURE()
+    } else {
+        log.info "Skipping DESeq2 (--skip_deseq2 true)"
+    }
+
+    // ── Tool & environment version capture ────────────────────────────────
+    VERSIONS_CAPTURE()
 }
 
-/*
- * Processes
- */
+// ─── Processes ───────────────────────────────────────────────────────────────
 
 process QC_FASTQC {
-  tag "${sample}"
-  cpus params.threads
-  memory params.memory_fastqc
-  time '2h'
+    tag "${sample}"
+    label 'process_low'
 
-  publishDir "${params.outdir}/qc/fastqc", mode: 'copy'
+    publishDir "${params.outdir}/qc/fastqc/${sample}", mode: 'copy'
 
-  input:
-    tuple val(sample), val(condition), path(fq1), path(fq2)
+    input:
+        tuple val(sample), val(condition), path(fq1), path(fq2)
 
-  output:
-    path "*_fastqc.zip", emit: zips
-    path "*_fastqc.html", emit: htmls
+    output:
+        path "*_fastqc.zip",  emit: zips
+        path "*_fastqc.html", emit: htmls
 
-  script:
-    def se_or_pe = (fq2 ? "PE" : "SE")
-    """
-    set -euo pipefail
-    mkdir -p logs
-    echo "[FastQC] sample=${sample} type=${se_or_pe}" | tee logs/fastqc_${sample}.log
-
-    fastqc -t ${task.cpus} -o . ${fq1} ${fq2 ?: ''} 2>&1 | tee -a logs/fastqc_${sample}.log
-    """
+    script:
+        def reads = fq2 ? "${fq1} ${fq2}" : "${fq1}"
+        """
+        fastqc -t ${task.cpus} -o . ${reads}
+        """
 }
 
 process QC_MULTIQC {
-  tag "multiqc"
-  cpus 1
-  memory '1 GB'
-  time '1h'
+    tag "multiqc"
+    label 'process_low'
 
-  publishDir "${params.outdir}/qc/multiqc", mode: 'copy'
+    publishDir "${params.outdir}/qc/multiqc", mode: 'copy'
 
-  input:
-    path fastqc_files
+    input:
+        path fastqc_zips
 
-  output:
-    path "multiqc_report.html"
-    path "multiqc_data", optional: true
+    output:
+        path "multiqc_report.html"
+        path "multiqc_data", optional: true
 
-  script:
-    """
-    set -euo pipefail
-    multiqc -f -o . ${fastqc_files.join(' ')}
-    """
+    script:
+        """
+        multiqc -f -o . .
+        """
 }
 
 process REF_GET {
-  tag "reference"
-  cpus 1
-  memory '1 GB'
-  time '2h'
+    tag "reference"
+    label 'process_low'
 
-  publishDir "${params.outdir}/ref", mode: 'copy'
+    publishDir "${params.outdir}/ref", mode: 'copy'
 
-  output:
-    path "transcripts.fa.gz", emit: transcripts
+    output:
+        path "transcripts.fa.gz", emit: transcripts
 
-  script:
-    """
-    set -euo pipefail
-
-    if [ -n "${params.transcript_fasta ?: ''}" ]; then
-      echo "[REF] Using local transcript FASTA: ${params.transcript_fasta}"
-      in="${params.transcript_fasta}"
-      if [ ! -f "\$in" ]; then
-        echo "ERROR: transcript_fasta not found: \$in" >&2
-        exit 1
-      fi
-      # normalize to gz
-      if echo "\$in" | grep -qE '\\.gz$'; then
-        cp "\$in" transcripts.fa.gz
-      else
-        gzip -c "\$in" > transcripts.fa.gz
-      fi
-
-    elif [ -n "${params.transcript_url ?: ''}" ]; then
-      echo "[REF] Downloading transcript FASTA from URL: ${params.transcript_url}"
-      curl -L --fail -o transcripts.fa.gz "${params.transcript_url}"
-    else
-      echo "ERROR: Provide either --transcript_fasta or --transcript_url, or provide --salmon_index to skip reference." >&2
-      exit 1
-    fi
-    """
+    script:
+        if (params.transcript_fasta) {
+            """
+            set -euo pipefail
+            in="${params.transcript_fasta}"
+            [[ -f "\$in" ]] || { echo "ERROR: transcript_fasta not found: \$in" >&2; exit 1; }
+            if echo "\$in" | grep -qE '\\.gz\$'; then
+                cp "\$in" transcripts.fa.gz
+            else
+                gzip -c "\$in" > transcripts.fa.gz
+            fi
+            """
+        } else {
+            """
+            curl -fsSL -o transcripts.fa.gz "${params.transcript_url}"
+            """
+        }
 }
 
 process INDEX_SALMON {
-  tag "salmon_index"
-  cpus params.threads
-  memory '4 GB'
-  time '6h'
+    tag "salmon_index"
+    label 'process_high'
 
-  publishDir "${params.outdir}/ref/salmon_index", mode: 'copy'
+    publishDir "${params.outdir}/ref/salmon_index", mode: 'copy'
 
-  input:
-    path transcripts
+    input:
+        path transcripts
 
-  output:
-    path "salmon_index", emit: index_dir
+    output:
+        path "salmon_index", emit: index_dir
 
-  script:
-    """
-    set -euo pipefail
-    mkdir -p salmon_index
-    salmon index -t ${transcripts} -i salmon_index -p ${task.cpus}
-    """
+    script:
+        """
+        salmon index \
+            -t ${transcripts} \
+            -i salmon_index \
+            -p ${task.cpus}
+        """
 }
 
 process QUANT_SALMON {
-  tag "${sample}"
-  cpus params.threads
-  memory params.memory_salmon
-  time '6h'
+    tag "${sample}"
+    label 'process_medium'
 
-  publishDir "${params.outdir}/quant", mode: 'copy'
+    publishDir "${params.outdir}/quant", mode: 'copy'
 
-  input:
-    tuple val(sample), val(condition), path(fq1), path(fq2)
-    path index_dir
+    input:
+        tuple val(sample), val(condition), path(fq1), path(fq2)
+        path index_dir
 
-  output:
-    tuple val(sample), val(condition), path("${sample}"), emit: quants
+    output:
+        tuple val(sample), val(condition), path("${sample}"), emit: quants
 
-  script:
-    def libType = "A" // auto-detect
-    def cmd = fq2 ?
-      "salmon quant -i ${index_dir} -l ${libType} -1 ${fq1} -2 ${fq2} -p ${task.cpus} -o ${sample}" :
-      "salmon quant -i ${index_dir} -l ${libType} -r ${fq1} -p ${task.cpus} -o ${sample}"
-
-    """
-    set -euo pipefail
-    mkdir -p ${sample}
-    ${cmd} 2>&1 | tee ${sample}/salmon_${sample}.log
-    """
+    script:
+        def reads = fq2 ? "-1 ${fq1} -2 ${fq2}" : "-r ${fq1}"
+        """
+        salmon quant \
+            -i ${index_dir} \
+            -l A \
+            ${reads} \
+            -p ${task.cpus} \
+            --validateMappings \
+            --gcBias \
+            -o ${sample} \
+            2>&1 | tee ${sample}_salmon.log
+        """
 }
 
 process DE_DESEQ2 {
-  tag "deseq2"
-  cpus 1
-  memory params.memory_deseq2
-  time '4h'
+    tag "deseq2"
+    label 'process_medium'
 
-  publishDir "${params.outdir}/deseq2", mode: 'copy'
+    publishDir "${params.outdir}/deseq2", mode: 'copy'
 
-  input:
-    path samplesheet
-    path quant_dirs
+    input:
+        path samplesheet
+        path quant_dirs
+        path gtf
+        path rscript
 
-  output:
-    path "deseq2_results.csv"
-    path "normalized_counts.csv"
-    path "pca.png"
-    path "volcano.png"
-    path "sessionInfo.txt"
+    output:
+        path "deseq2_results.csv",    emit: results
+        path "normalized_counts.csv", emit: norm_counts
+        path "pca.png",               emit: pca
+        path "volcano.png",           emit: volcano
+        path "sessionInfo.txt",       emit: session_info
 
-  script:
-    """
-    set -euo pipefail
-    Rscript /work/scripts/run_deseq2.R \
-      --samples ${samplesheet} \
-      --quant_dirs ${quant_dirs.join(' ')} \
-      --outdir .
-    """
+    script:
+        // Build comma-separated list of staged quant directory names
+        def qd_names = (quant_dirs instanceof List)
+            ? quant_dirs.collect { it.name }.join(',')
+            : quant_dirs.name
+        def gtf_arg = (gtf.name == 'NO_FILE') ? '' : "--gtf ${gtf}"
+        """
+        Rscript ${rscript} \
+            --samples     ${samplesheet} \
+            --quant_dirs  "${qd_names}" \
+            ${gtf_arg} \
+            --outdir      .
+        """
 }
 
 process VERSIONS_CAPTURE {
-  tag "versions"
-  cpus 1
-  memory '1 GB'
-  time '1h'
+    tag "versions"
+    label 'process_low'
 
-  publishDir "${params.outdir}/versions", mode: 'copy'
+    publishDir "${params.outdir}/versions", mode: 'copy'
 
-  output:
-    path "tool_versions.txt"
-    path "conda_explicit.txt", optional: true
+    output:
+        path "tool_versions.txt"
 
-  script:
-    """
-    set -euo pipefail
-    bash /work/scripts/write_versions.sh
-    """
+    script:
+        """
+        {
+            echo "=== Tool Versions ==="
+            echo "Date       : \$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "Nextflow   : ${workflow.nextflow.version}"
+            echo ""
+            fastqc --version 2>&1 | head -1        || echo "FastQC   : not found"
+            multiqc --version 2>&1 | head -1       || echo "MultiQC  : not found"
+            salmon --version 2>&1 | head -2 | tail -1 || echo "Salmon   : not found"
+            Rscript -e 'cat("R          :", R.version\$major, ".", R.version\$minor, "\\n", sep="")' \
+                || echo "R          : not found"
+            Rscript -e 'cat("DESeq2     :", as.character(packageVersion("DESeq2")), "\\n")' \
+                || echo "DESeq2     : not found"
+            Rscript -e 'cat("tximport   :", as.character(packageVersion("tximport")), "\\n")' \
+                || echo "tximport   : not found"
+            Rscript -e 'cat("ggplot2    :", as.character(packageVersion("ggplot2")), "\\n")' \
+                || echo "ggplot2    : not found"
+        } > tool_versions.txt
+        """
 }
