@@ -1,0 +1,7 @@
+sample,condition,fastq_1,fastq_2
+ctrl_1,control,data/fastq/ctrl_1_R1.fastq.gz,data/fastq/ctrl_1_R2.fastq.gz
+ctrl_2,control,data/fastq/ctrl_2_R1.fastq.gz,data/fastq/ctrl_2_R2.fastq.gz
+ctrl_3,control,data/fastq/ctrl_3_R1.fastq.gz,data/fastq/ctrl_3_R2.fastq.gz
+trt_1,treatment,data/fastq/trt_1_R1.fastq.gz,data/fastq/trt_1_R2.fastq.gz
+trt_2,treatment,data/fastq/trt_2_R1.fastq.gz,data/fastq/trt_2_R2.fastq.gz
+trt_3,treatment,data/fastq/trt_3_R1.fastq.gz,data/fastq/trt_3_R2.fastq.gz
